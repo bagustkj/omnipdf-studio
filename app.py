@@ -2,33 +2,29 @@ import os
 import io
 import zipfile
 from flask import Flask, render_template, request, send_file, flash, redirect, url_for
-from PIL import Image
+from PIL import Image, ImageOps
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.pdfgen import canvas
+from reportlab.lib import colors
 from pypdf import PdfWriter, PdfReader
 
-app = Flask(__name__)
+base_dir = os.path.dirname(os.path.abspath(__file__))
+template_dir = os.path.join(base_dir, 'templates')
+
+app = Flask(__name__, template_folder=template_dir)
 app.secret_key = "omnipdf-secret-key-super-safe"
-
-
-UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'uploads')
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
-
 
 @app.route('/')
 def index():
     return render_template('index.html')
 
-
-#FITUR IMAGE TO PDF
 @app.route('/convert-image', methods=['POST'])
 def convert_image():
     files = request.files.getlist('images')
     if not files or files[0].filename == '':
-        flash('Silakan pilih minimal satu gambar!', 'danger')
+        flash('Pilih minimal satu gambar!', 'danger')
         return redirect(url_for('index'))
 
     image_list = []
@@ -36,22 +32,26 @@ def convert_image():
         if file and file.filename != '':
             try:
                 img = Image.open(file.stream)
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
+                img = ImageOps.exif_transpose(img)
+                if img.mode in ("RGBA", "P"):
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    bg.paste(img, mask=img.split()[3] if img.mode == "RGBA" else None)
+                    img = bg
+                elif img.mode != "RGB":
+                    img = img.convert("RGB")
                 image_list.append(img)
             except Exception:
                 continue
 
     if not image_list:
-        flash('Gagal memproses gambar.', 'danger')
+        flash('Gagal mengolah gambar!', 'danger')
         return redirect(url_for('index'))
 
-    output_path = os.path.join(app.config['UPLOAD_FOLDER'], 'converted_images.pdf')
-    image_list[0].save(output_path, save_all=True, append_images=image_list[1:])
-    return send_file(output_path, as_attachment=True, download_name='OmniPDF_Images.pdf')
+    pdf_buffer = io.BytesIO()
+    image_list[0].save(pdf_buffer, format='PDF', save_all=True, append_images=image_list[1:])
+    pdf_buffer.seek(0)
+    return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Images.pdf', mimetype='application/pdf')
 
-
-# 2. FITUR TEXT TO PDF
 @app.route('/convert-text', methods=['POST'])
 def convert_text():
     text_content = request.form.get('text_content', '').strip()
@@ -61,34 +61,31 @@ def convert_text():
         text_content = uploaded_file.read().decode('utf-8', errors='ignore')
 
     if not text_content:
-        flash('Masukkan teks atau unggah file TXT terlebih dahulu!', 'danger')
+        flash('Masukkan teks atau upload file TXT!', 'danger')
         return redirect(url_for('index'))
 
-    output_path = os.path.join(app.config['UPLOAD_FOLDER'], 'converted_text.pdf')
-    doc = SimpleDocTemplate(output_path, pagesize=letter)
+    pdf_buffer = io.BytesIO()
+    doc = SimpleDocTemplate(pdf_buffer, pagesize=letter)
     styles = getSampleStyleSheet()
-    
-    custom_style = ParagraphStyle(
-        'CustomStyle', parent=styles['Normal'], fontSize=11, leading=16, spaceAfter=10
-    )
+    style = ParagraphStyle('Custom', parent=styles['Normal'], fontSize=11, leading=16)
 
     story = []
-    for p in text_content.split('\n'):
-        if p.strip():
-            clean_p = p.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-            story.append(Paragraph(clean_p, custom_style))
+    for line in text_content.split('\n'):
+        if line.strip():
+            clean_text = line.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            story.append(Paragraph(clean_text, style))
         else:
             story.append(Spacer(1, 10))
 
     doc.build(story)
-    return send_file(output_path, as_attachment=True, download_name='OmniPDF_Document.pdf')
+    pdf_buffer.seek(0)
+    return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Document.pdf', mimetype='application/pdf')
 
-#FITUR MERGE PDF
 @app.route('/merge-pdf', methods=['POST'])
 def merge_pdf():
     files = request.files.getlist('pdf_files')
     if not files or len(files) < 2 or files[0].filename == '':
-        flash('Pilih minimal 2 file PDF untuk digabungkan!', 'danger')
+        flash('Pilih minimal 2 file PDF!', 'danger')
         return redirect(url_for('index'))
 
     merger = PdfWriter()
@@ -99,18 +96,15 @@ def merge_pdf():
             count += 1
 
     if count < 2:
-        flash('Minimal harus ada 2 file PDF yang valid!', 'danger')
+        flash('Minimal 2 file PDF valid!', 'danger')
         return redirect(url_for('index'))
 
-    output_path = os.path.join(app.config['UPLOAD_FOLDER'], 'merged_output.pdf')
-    with open(output_path, 'wb') as f_out:
-        merger.write(f_out)
+    pdf_buffer = io.BytesIO()
+    merger.write(pdf_buffer)
     merger.close()
+    pdf_buffer.seek(0)
+    return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Merged.pdf', mimetype='application/pdf')
 
-    return send_file(output_path, as_attachment=True, download_name='OmniPDF_Merged.pdf')
-
-
-# 4. FITUR SPLIT PDF
 @app.route('/split-pdf', methods=['POST'])
 def split_pdf():
     file = request.files.get('pdf_file')
@@ -120,7 +114,7 @@ def split_pdf():
 
     reader = PdfReader(file)
     if len(reader.pages) < 2:
-        flash('File PDF minimal harus memiliki 2 halaman untuk dipisah!', 'danger')
+        flash('File PDF minimal harus 2 halaman!', 'danger')
         return redirect(url_for('index'))
 
     zip_buffer = io.BytesIO()
@@ -134,37 +128,63 @@ def split_pdf():
             zip_file.writestr(f"Halaman_{i+1}.pdf", page_buffer.getvalue())
 
     zip_buffer.seek(0)
-    return send_file(zip_buffer, as_attachment=True, download_name='OmniPDF_Split_Pages.zip', mimetype='application/zip')
+    return send_file(zip_buffer, as_attachment=True, download_name='OmniPDF_Split.zip', mimetype='application/zip')
 
-
-# 5. FITUR ROTATE PDF
-@app.route('/rotate-pdf', methods=['POST'])
-def rotate_pdf():
+@app.route('/protect-pdf', methods=['POST'])
+def protect_pdf():
     file = request.files.get('pdf_file')
-    angle = request.form.get('angle', '90')
+    password = request.form.get('password', '').strip()
+
+    if not file or not password or not file.filename.lower().endswith('.pdf'):
+        flash('Pilih file PDF dan isi password!', 'danger')
+        return redirect(url_for('index'))
+
+    reader = PdfReader(file)
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+
+    writer.encrypt(user_password=password, owner_password=password)
+    pdf_buffer = io.BytesIO()
+    writer.write(pdf_buffer)
+    writer.close()
+    pdf_buffer.seek(0)
+    return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Protected.pdf', mimetype='application/pdf')
+
+@app.route('/watermark-pdf', methods=['POST'])
+def watermark_pdf():
+    file = request.files.get('pdf_file')
+    text = request.form.get('watermark_text', 'CONFIDENTIAL').strip()
 
     if not file or not file.filename.lower().endswith('.pdf'):
         flash('Pilih file PDF yang valid!', 'danger')
         return redirect(url_for('index'))
 
-    try:
-        reader = PdfReader(file)
-        writer = PdfWriter()
-        for page in reader.pages:
-            page.rotate(int(angle))
-            writer.add_page(page)
+    reader = PdfReader(file)
+    writer = PdfWriter()
 
-        output_path = os.path.join(app.config['UPLOAD_FOLDER'], 'rotated.pdf')
-        with open(output_path, 'wb') as f_out:
-            writer.write(f_out)
+    for page in reader.pages:
+        w = float(page.mediabox.width)
+        h = float(page.mediabox.height)
 
-        return send_file(output_path, as_attachment=True, download_name='OmniPDF_Rotated.pdf')
-    except Exception:
-        flash('Gagal memutar file PDF.', 'danger')
-        return redirect(url_for('index'))
+        wm_buffer = io.BytesIO()
+        c = canvas.Canvas(wm_buffer, pagesize=(w, h))
+        c.setFont("Helvetica-Bold", 36)
+        c.setFillColor(colors.gray, alpha=0.3)
+        c.saveState()
+        c.translate(w / 2, h / 2)
+        c.rotate(45)
+        c.drawCentredString(0, 0, text)
+        c.restoreState()
+        c.save()
 
+        wm_buffer.seek(0)
+        wm_reader = PdfReader(wm_buffer)
+        page.merge_page(wm_reader.pages[0])
+        writer.add_page(page)
 
-app = app
-
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    pdf_buffer = io.BytesIO()
+    writer.write(pdf_buffer)
+    writer.close()
+    pdf_buffer.seek(0)
+    return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Watermarked.pdf', mimetype='application/pdf')
