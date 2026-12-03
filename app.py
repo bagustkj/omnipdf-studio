@@ -188,3 +188,6 @@ def watermark_pdf():
     writer.close()
     pdf_buffer.seek(0)
     return send_file(pdf_buffer, as_attachment=True, download_name='OmniPDF_Watermarked.pdf', mimetype='application/pdf')
+
+if __name__ == '__main__':
+    app.run(debug=True)
